@@ -1,171 +1,255 @@
-// ─────────────────────────────────────────────────────────
-// FILE: client/src/App.jsx
-// PURPOSE: The main React component — the entire chat UI.
-//          It calls our Node.js backend, which calls Gemini.
-// ─────────────────────────────────────────────────────────
- 
 import { useState, useRef, useEffect } from 'react';
 import './App.css';
- 
-// The URL of our Node.js backend server
-// This is where React sends messages to
+
 const BACKEND_URL = 'http://localhost:5000/api/chat';
- 
+
 export default function App() {
- 
-  // 'messages' stores the chat bubbles shown on screen
-  // Each message has: { role: 'user' or 'ai', text: '...' }
-  const [messages, setMessages] = useState([]);
- 
-  // 'history' stores the conversation in Gemini's required format
-  // We send this to the backend so the AI remembers the conversation
-  const [history, setHistory] = useState([]);
- 
-  // 'input' is what the user is currently typing
+
+const [messages, setMessages] = useState([]);
+
+  const [history, setHistory] = useState(() => {
+    try {
+      const saved = localStorage.getItem('chatHistory');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
   const [input, setInput] = useState('');
- 
-  // 'loading' is true while waiting for the AI response
   const [loading, setLoading] = useState(false);
- 
-  // This ref lets us scroll to the latest message automatically
+  const [systemPrompt, setSystemPrompt] = useState(
+    'You are a helpful AI assistant.'
+  );
+  const [showSettings, setShowSettings] = useState(false);
+
   const bottomRef = useRef(null);
- 
-  // Auto-scroll to the bottom whenever messages change
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
- 
- 
-  // ── sendMessage ─────────────────────────────────────────
-  // This function runs when the user clicks Send or presses Enter
+
+  useEffect(() => {
+    if (messages.length > 0) {
+      localStorage.setItem('chatHistory', JSON.stringify(history));
+    }
+  }, [messages, history]);
+
   async function sendMessage() {
     const userText = input.trim();
- 
-    // Don't send if the input is empty or we are still waiting
     if (!userText || loading) return;
- 
-    // 1. Show the user's message in the chat immediately
-    setMessages(prev => [...prev, { role: 'user', text: userText }]);
- 
-    // 2. Clear the text input
+
+    // ✅ ONE AI MESSAGE with thinking state
+    setMessages(prev => [
+      ...prev,
+      { role: 'user', text: userText },
+      { role: 'ai', text: '', thinking: true }
+    ]);
+
     setInput('');
- 
-    // 3. Show 'Thinking...' placeholder
     setLoading(true);
- 
-    // 4. Build the new history entry for this message
+
+    let hasStartedStreaming = false;
+
     const newHistory = [
       ...history,
       { role: 'user', parts: [{ text: userText }] }
     ];
- 
+
     try {
-      // 5. Send the message AND the full history to our backend
       const response = await fetch(BACKEND_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: userText,
-          history: history  // send full conversation so AI remembers
+          history,
+          systemPrompt
         })
       });
- 
-      // 6. Parse the JSON response from our backend
-      const data = await response.json();
- 
-      // 7. If the backend returned an error, show it
-      if (data.error) {
-        setMessages(prev => [...prev, { role: 'error', text: `Error: ${data.error}` }]);
-        setLoading(false);
-        return;
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let fullReply = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        const chunk = decoder.decode(value);
+        const lines = chunk.split('\n');
+
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+
+          const data = line.replace('data: ', '').trim();
+          if (data === '[DONE]') break;
+
+          try {
+            const parsed = JSON.parse(data);
+
+            if (parsed.text) {
+
+              // ✅ FIRST CHUNK → stop thinking
+              if (!hasStartedStreaming) {
+                hasStartedStreaming = true;
+
+                setMessages(prev => {
+                  const updated = [...prev];
+                  updated[updated.length - 1] = {
+                    ...updated[updated.length - 1],
+                    thinking: false
+                  };
+                  return updated;
+                });
+              }
+
+              fullReply += parsed.text;
+
+              setMessages(prev => {
+                const updated = [...prev];
+                updated[updated.length - 1] = {
+                  role: 'ai',
+                  text: fullReply,
+                  thinking: false
+                };
+                return updated;
+              });
+            }
+
+          } catch { }
+        }
       }
- 
-      // 8. Show the AI response in the chat
-      setMessages(prev => [...prev, { role: 'ai', text: data.reply }]);
- 
-      // 9. Update the history with both the user message and AI response
-      //    We need this so next message has full context
+
       setHistory([
         ...newHistory,
-        { role: 'model', parts: [{ text: data.reply }] }
+        { role: 'model', parts: [{ text: fullReply }] }
       ]);
- 
+
     } catch (err) {
-      // Handle network errors (e.g., backend is not running)
-      setMessages(prev => [
-        ...prev,
-        { role: 'error', text: 'Could not reach the server. Is the backend running?' }
-      ]);
+      setMessages(prev => {
+        const updated = [...prev];
+        updated[updated.length - 1] = {
+          role: 'error',
+          text: 'Error: ' + err.message
+        };
+        return updated;
+      });
     }
- 
+
     setLoading(false);
   }
- 
- 
-  // ── handleKeyDown ────────────────────────────────────────
-  // Send on Enter key. Shift+Enter = new line (don't send).
+
   function handleKeyDown(e) {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendMessage();
     }
   }
- 
- 
-  // ── clearChat ────────────────────────────────────────────
-  // Reset everything to start a fresh conversation
+
   function clearChat() {
     setMessages([]);
     setHistory([]);
+    localStorage.removeItem('chatHistory');
   }
- 
- 
-  // ── RENDER ───────────────────────────────────────────────
+
   return (
     <div className='app'>
       <h1>AI Chat Assistant</h1>
- 
-      {/* Clear button — only shows if there are messages */}
+
       {messages.length > 0 && (
         <button className='clear-btn' onClick={clearChat}>
           Clear Chat
         </button>
       )}
- 
-      {/* Chat message area */}
+
+      <button
+        onClick={() => setShowSettings(!showSettings)}
+        style={{
+          marginBottom: '8px',
+          padding: '6px 14px',
+          background: 'none',
+          border: '1px solid #ddd',
+          borderRadius: '6px',
+          cursor: 'pointer',
+          fontSize: '13px'
+        }}
+      >
+        {showSettings ? 'Hide Settings' : 'AI Settings'}
+      </button>
+
+      {showSettings && (
+        <div style={{
+          marginBottom: '12px',
+          padding: '12px',
+          background: '#f8fafc',
+          border: '1px solid #ddd',
+          borderRadius: '8px'
+        }}>
+          <label style={{
+            fontSize: '13px',
+            fontWeight: '600',
+            display: 'block',
+            marginBottom: '6px'
+          }}>
+            System Prompt:
+          </label>
+
+          <textarea
+            rows={3}
+            value={systemPrompt}
+            onChange={e => setSystemPrompt(e.target.value)}
+            style={{
+              width: '100%',
+              padding: '8px',
+              border: '1px solid #ddd',
+              borderRadius: '6px',
+              fontSize: '13px'
+            }}
+          />
+
+          <p style={{ fontSize: '11px', color: '#888', marginTop: '4px' }}>
+            This controls how the AI behaves.
+          </p>
+        </div>
+      )}
+
       <div className='chat-box'>
- 
-        {/* Show placeholder text if no messages yet */}
+
         {messages.length === 0 && (
           <p style={{ color: '#999', textAlign: 'center', marginTop: '40px' }}>
             Ask me anything to get started...
           </p>
         )}
- 
-        {/* Render each message as a bubble */}
+
         {messages.map((msg, index) => (
-          <div
-            key={index}
-            className={`message ${msg.role}`}
-          >
-            {msg.text}
+          <div key={index} className={`message ${msg.role}`}>
+
+            {/* ✅ SAME DIV handles both states */}
+            {msg.role === 'ai' && msg.thinking ? (
+              <div className="thinking">
+                typing<span></span><span></span><span></span>
+              </div>
+            ) : (
+              <div
+                dangerouslySetInnerHTML={{
+                  __html: msg.text.replace(
+                    /(https?:\/\/[^\s]+)/g,
+                    '<a href="$1" target="_blank">$1</a>'
+                  )
+                }}
+              />
+            )}
+
           </div>
         ))}
- 
-        {/* Show 'Thinking...' while waiting for AI */}
-        {loading && (
-          <div className='message loading'>Thinking...</div>
-        )}
- 
-        {/* Invisible div at the bottom — used for auto-scroll */}
+
         <div ref={bottomRef} />
       </div>
- 
-      {/* Input area at the bottom */}
+
       <div className='input-row'>
         <textarea
           rows={2}
-          placeholder='Type your message... (Enter to send, Shift+Enter for new line)'
+          placeholder='Type your message...'
           value={input}
           onChange={e => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
@@ -175,7 +259,6 @@ export default function App() {
           {loading ? '...' : 'Send'}
         </button>
       </div>
- 
     </div>
   );
 }
