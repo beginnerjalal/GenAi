@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import './App.css';
 
-const BACKEND_URL = 'http://localhost:5000/api/chat';
+const BACKEND_URL = 'https://genai-htu0.onrender.com/api/chat';
 
 export default function App() {
 
